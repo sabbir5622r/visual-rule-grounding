@@ -1,6 +1,7 @@
 import argparse
 import csv
 from pathlib import Path
+from textwrap import fill
 
 import matplotlib
 
@@ -10,9 +11,10 @@ from matplotlib import font_manager
 from matplotlib.colors import Normalize
 from matplotlib.lines import Line2D
 import numpy as np
+from PIL import ImageOps
 
-from analyze_results import CORE_CONDITIONS, DEFAULT_TABLES, LANGUAGES, METHODS, MODELS, REPLAYS, ROOT
-from dataset_figures import load_examples, plot_gallery, plot_rule_example, write_photo_manifest
+from analyze_results import CORE_CONDITIONS, DEFAULT_TABLES, LANGUAGES, METHODS, MODELS, REPLAYS, ROOT, find_runs, read_run, replay_execution
+from dataset_figures import counts_label, load_examples, plot_gallery, plot_rule_example, write_photo_manifest
 
 DEFAULT_FIGURES = ROOT / "results" / "paper_analysis" / "figures"
 MODEL_NAMES = dict(zip(MODELS, ("Qwen", "Gemma", "Centurio Aya", "SmolVLM2"), strict=True))
@@ -124,7 +126,7 @@ def plot_pair_accuracy(rows, dataset, directory, filename):
 
 def plot_paired_effects(rows, directory):
     table = select_rows([row for row in rows if row["baseline"] == "direct"], "rord", "model", "language", "method")
-    figure, axes = plt.subplots(1, 2, figsize=(11.5, 4.1), sharey=True, layout="constrained")
+    figure, axes = plt.subplots(1, 2, figsize=(11.5, 4.9), sharey=True, layout="constrained")
     positions = np.arange(len(MODELS))
     for axis, language in zip(axes, LANGUAGES, strict=True):
         axis.axvline(0, color="0.5", linewidth=0.9)
@@ -142,7 +144,7 @@ def plot_paired_effects(rows, directory):
         axis.grid(axis="x", color="0.88")
         axis.set_axisbelow(True)
     axes[0].invert_yaxis()
-    place_shared_legend(figure, axes[-1], ncol=2)
+    place_shared_legend(figure, axes[-1], bottom=0.37, ncol=2)
     save_figure(figure, directory, "06_paired_method_effects")
 
 
@@ -309,6 +311,88 @@ def plot_count_quality(rows, directory):
     save_figure(figure, directory, "14_visual_count_errors")
 
 
+def plot_combined_gallery(examples):
+    panels = (("rord", "(a) RORD"), ("heldout", "(b) Held-out photographs"), ("scenediff", "(c) SceneDiff"))
+    figure = plt.figure(figsize=(24, 10.8))
+    width = 3.75
+    height = width * 9 / 16
+    for column, (dataset, label) in enumerate(panels):
+        center = 4 + 8 * column
+        for row, example in enumerate(examples[dataset]):
+            bottom = 10.75 - height - 3.4 * row
+            for side, name in enumerate(("Original", "Reference")):
+                x = center + (side - 0.5) * 3.9
+                axis = figure.add_axes([(x - width / 2) / 24, bottom / 10.8, width / 24, height / 10.8])
+                image = ImageOps.pad(example["pictures"][side], (1280, 720), color="#F2F3F4")
+                axis.imshow(image)
+                axis.axis("off")
+                condition = ("original", "image_edit")[side]
+                counts = counts_label(example["conditions"][condition])
+                figure.text(x / 24, (bottom - 0.08) / 10.8, f"{name}  ·  {counts}", ha="center", va="top")
+            a, b = example["labels"]
+            figure.text(center / 24, (bottom - 0.47) / 10.8, example["setting"],
+                        weight="bold", ha="center", va="top")
+            figure.text(center / 24, (bottom - 0.82) / 10.8, f"A: {a}    ·    B: {b}", ha="center", va="top")
+        figure.text(center / 24, 0.005, label, ha="center", va="bottom", fontsize=22)
+    return figure
+
+
+def stairwell_predictions(results, example):
+    group = example["conditions"]["original"]["group"]
+    cases = {}
+    for dataset, source, archive in find_runs(results):
+        if dataset != "heldout":
+            continue
+        run = read_run(dataset, source, archive)
+        model = run["model"]
+        if model not in ("qwen", "gemma"):
+            continue
+        if run["fingerprint"] != example["dataset_sha256"]:
+            raise ValueError(f"Stairwell photograph and predictions use different datasets in {source}")
+        rows = [row for row in run["predictions"] if row["group"] == group and row["language"] == "bn"
+                and row["condition"] == "original" and row["method"] in METHODS[1:]]
+        predictions = {row["method"]: row for row, _, _ in replay_execution(rows, run["examples"])}
+        item = run["examples"][predictions["execute"]["id"]]
+        reference = example["conditions"]["original"]
+        if any(item[key] != reference[key] for key in ("image", "values", "rule_code", "answer")):
+            raise ValueError(f"Stairwell inputs differ across languages in {source}")
+        if predictions["execute"]["raw"]["values"] != predictions["constrained"]["raw"]["values"]:
+            raise ValueError(f"Count outputs differ between methods in {source}")
+        if model in cases and cases[model] != predictions:
+            raise ValueError(f"Conflicting stairwell predictions for {model}")
+        cases[model] = predictions
+    return cases
+
+
+def plot_failure_cases(example, cases):
+    figure = plt.figure(figsize=(15, 5.2))
+    photo = figure.add_axes([0.01, 0.41, 0.32, 0.57])
+    photo.imshow(example["pictures"][0])
+    photo.axis("off")
+    reference = example["conditions"]["original"]
+    gold = "YES" if reference["answer"] else "NO"
+    a, b = example["labels"]
+    figure.text(0.17, 0.345, f"A: {a}\nB: {b}", ha="center", va="top", linespacing=1.3)
+    figure.text(0.17, 0.13, f"Verified: {counts_label(reference)}", ha="center")
+    figure.text(0.17, 0.035, f"Gold decision: {gold}", ha="center", weight="bold")
+    figure.text(0.675, 0.925, f"Held-out stairwell   ·   Bangla rule   ·   {reference['rule_code']}",
+                ha="center", weight="bold")
+    for model, top in (("qwen", 0.78), ("gemma", 0.35)):
+        counts = cases[model]["execute"]["raw"]["values"]
+        figure.text(0.36, top, f"{MODEL_NAMES[model]}    ·    Predicted counts: {counts}", weight="bold")
+        for method, y in (("execute", top - 0.135), ("constrained", top - 0.285)):
+            row = cases[model][method]
+            answer = row["answer"]
+            decision = "Unparsed" if answer is None else ("YES" if answer else "NO")
+            correct = answer is row["gold"]
+            color = "#006B51" if correct else "#A93228"
+            figure.text(0.36, y, "Free-form" if method == "execute" else "Constrained", va="center")
+            figure.text(0.51, y, fill(row["raw"]["rule"], 29), va="center", parse_math=False)
+            figure.text(0.985, y, decision, color=color, va="center", ha="right", weight="bold",
+                        bbox=dict(facecolor="#DCF1E9" if correct else "#FAE5DE", edgecolor="none", pad=5))
+    return figure
+
+
 def main():
     args = parse_arguments()
     set_style(args.font_dir)
@@ -324,6 +408,13 @@ def main():
                           ("scenediff", "03_scenediff_photo_gallery")):
         if dataset in examples:
             save_figure(plot_gallery(examples[dataset]), args.output, stem)
+    if {"rord", "heldout", "scenediff"} <= examples.keys():
+        save_figure(plot_combined_gallery(examples), args.output, "16_combined_photo_gallery")
+    if "heldout" in examples:
+        stairwell = next(item for item in examples["heldout"] if item["setting"] == "Stairwell")
+        cases = stairwell_predictions(args.results, stairwell)
+        if "qwen" in cases and "gemma" in cases:
+            save_figure(plot_failure_cases(stairwell, cases), args.output, "17_qualitative_failure_cases")
     if examples:
         write_photo_manifest(args.output, examples)
     for dataset, stem in (("rord", "04_rord_pair_accuracy"), ("heldout", "05_heldout_pair_accuracy"),
