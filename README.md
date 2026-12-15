@@ -113,6 +113,24 @@ python analysis/make_figures.py
 
 The scripts write to `results/paper_analysis/`. Figure generation requires Times New Roman. Use `--font-dir` if Matplotlib cannot find it.
 
+### 6. Audit rule generation
+
+Use the Qwen and Gemma result archives from step 5. The first command checks Qwen's Bangla parsing failures and both models' thresholds. The second replays Gemma's saved predictions with shortened final thresholds as a sensitivity check.
+
+```bash
+python analysis/audit_rules.py
+python experiments/gemma_decoder_audit.py replay
+```
+
+With access to the Gemma checkpoint, inspect token prefixes or rerun the decoder with alternative stop tokens. The GPU run uses the same two-GPU setup as the original Gemma evaluation.
+
+```bash
+python experiments/gemma_decoder_audit.py tokens
+python experiments/gemma_decoder_audit.py gpu
+```
+
+Outputs are saved in `results/paper_analysis/rule_audit/`.
+
 ## Repository structure
 
 ```text
