@@ -1,5 +1,6 @@
 import argparse
 import csv
+import json
 from pathlib import Path
 from textwrap import fill
 
@@ -14,6 +15,7 @@ import numpy as np
 from PIL import ImageOps
 
 from analyze_results import CORE_CONDITIONS, DEFAULT_TABLES, LANGUAGES, METHODS, MODELS, REPLAYS, ROOT, find_runs, read_run, replay_execution
+from analysis.paper_inputs import apply_audit, controls
 from dataset_figures import counts_label, load_examples, plot_gallery, plot_rule_example, write_photo_manifest
 
 DEFAULT_FIGURES = ROOT / "results" / "paper_analysis" / "figures"
@@ -45,8 +47,8 @@ def set_style(font_directory):
                 font_manager.fontManager.addfont(str(path))
     try:
         font_manager.findfont(font_manager.FontProperties(family=font_name), fallback_to_default=False)
-    except ValueError as error:
-        raise RuntimeError("Install Times New Roman or pass --font-dir with its font files.") from error
+    except ValueError:
+        font_name = "Liberation Serif" if any(f.name == "Liberation Serif" for f in font_manager.fontManager.ttflist) else "DejaVu Serif"
     plt.rcParams.update({
         "font.family": font_name,
         "font.size": 18,
@@ -126,7 +128,7 @@ def plot_pair_accuracy(rows, dataset, directory, filename):
 
 def plot_paired_effects(rows, directory):
     table = select_rows([row for row in rows if row["baseline"] == "direct"], "rord", "model", "language", "method")
-    figure, axes = plt.subplots(1, 2, figsize=(11.5, 4.9), sharey=True, layout="constrained")
+    figure, axes = plt.subplots(1, 2, figsize=(10, 5.2), sharey=True, layout="constrained")
     positions = np.arange(len(MODELS))
     for axis, language in zip(axes, LANGUAGES, strict=True):
         axis.axvline(0, color="0.5", linewidth=0.9)
@@ -137,14 +139,14 @@ def plot_paired_effects(rows, directory):
             high = 100 * np.array([float(row["ci_high"]) for row in selected])
             error = np.maximum(0, np.stack((center - low, high - center)))
             axis.errorbar(center, positions + offset, xerr=error, fmt="o", capsize=4,
-                          color=METHOD_COLORS[method], label=METHOD_NAMES[method])
+                          color=METHOD_COLORS[method], label=METHOD_NAMES[method].removesuffix(" execution"))
         axis.set_xlabel(f"{LANGUAGE_NAMES[language]}\nChange vs. direct (pp)")
         axis.set_xlim(-34, 65)
         axis.set_yticks(positions, list(MODEL_NAMES.values()))
         axis.grid(axis="x", color="0.88")
         axis.set_axisbelow(True)
     axes[0].invert_yaxis()
-    place_shared_legend(figure, axes[-1], bottom=0.37, ncol=2)
+    place_shared_legend(figure, axes[-1], bottom=0.39, ncol=2)
     save_figure(figure, directory, "06_paired_method_effects")
 
 
@@ -189,7 +191,7 @@ def plot_pair_outcomes(rows, directory):
 
 def plot_rule_quality(rows, directory):
     table = select_rows(rows, "rord", "model", "language", "method")
-    figure, axes = plt.subplots(1, 2, figsize=(11.5, 4.9), sharey=True, layout="constrained")
+    figure, axes = plt.subplots(1, 2, figsize=(10, 5.2), sharey=True, layout="constrained")
     positions = np.arange(len(MODELS))
     for axis, language in zip(axes, LANGUAGES, strict=True):
         for offset, method in zip((-0.15, 0.15), METHODS[1:], strict=True):
@@ -244,7 +246,7 @@ def plot_decision_changes(rows, directory):
 
 def plot_accuracy_gap(rows, directory):
     table = select_rows(rows, "rord", "model", "language", "method")
-    figure, axes = plt.subplots(1, 2, figsize=(11.5, 4.9), sharex=True, sharey=True, layout="constrained")
+    figure, axes = plt.subplots(1, 2, figsize=(10, 5.2), sharex=True, sharey=True, layout="constrained")
     for axis, language in zip(axes, LANGUAGES, strict=True):
         axis.plot([0, 100], [0, 100], linestyle=":", color="0.55", linewidth=1)
         for model in MODELS:
@@ -337,7 +339,7 @@ def plot_combined_gallery(examples):
     return figure
 
 
-def stairwell_predictions(results, example):
+def stairwell_predictions(results, example, policy):
     group = example["conditions"]["original"]["group"]
     cases = {}
     for dataset, source, archive in find_runs(results):
@@ -347,6 +349,8 @@ def stairwell_predictions(results, example):
         model = run["model"]
         if model not in ("qwen", "gemma"):
             continue
+        if policy == "model" and run["config"].get("stop_policy") != "model":
+            apply_audit(run, controls()[model])
         if run["fingerprint"] != example["dataset_sha256"]:
             raise ValueError(f"Stairwell photograph and predictions use different datasets in {source}")
         rows = [row for row in run["predictions"] if row["group"] == group and row["language"] == "bn"
@@ -412,7 +416,8 @@ def main():
         save_figure(plot_combined_gallery(examples), args.output, "16_combined_photo_gallery")
     if "heldout" in examples:
         stairwell = next(item for item in examples["heldout"] if item["setting"] == "Stairwell")
-        cases = stairwell_predictions(args.results, stairwell)
+        manifest = json.loads((args.tables / "analysis_manifest.json").read_text())
+        cases = stairwell_predictions(args.results, stairwell, manifest["stop_policy"])
         if "qwen" in cases and "gemma" in cases:
             save_figure(plot_failure_cases(stairwell, cases), args.output, "17_qualitative_failure_cases")
     if examples:
@@ -428,6 +433,22 @@ def main():
         (plot_count_quality, "diagnostics"),
     ):
         plot(tables[table], args.output)
+    if (args.tables / "ablations.csv").is_file():
+        rows = read_table(args.tables, "ablations.csv")
+        figure, axis = plt.subplots(figsize=(10, 4.6), layout="constrained")
+        order = [(model, lang) for model in ("qwen", "gemma") for lang in LANGUAGES]
+        axis.axvline(50, ls="--", color="0.5")
+        axis.axvline(100 * 432 / 692, ls=":", color="0.5")
+        for name, marker, method in [("Full input", "o", "full"), ("Rule only", "s", "rule_only"),
+                                     ("Image only", "^", "image_only")]:
+            values = {(r["model"], r["language"]): float(r["full_accuracy" if method == "full" else "accuracy"])
+                      for r in rows if method == "full" or r["method"] == method}
+            axis.scatter([100 * values[k] for k in order], range(4), marker=marker, label=name, s=90)
+        axis.set_yticks(range(4), [MODEL_NAMES[m] + " " + l.upper() for m, l in order])
+        axis.invert_yaxis()
+        axis.set_xlabel("Decision accuracy (%)")
+        axis.legend(loc="lower center", bbox_to_anchor=(0.5, 1), ncol=3, frameon=False)
+        save_figure(figure, args.output, "19_input_ablation_accuracy")
     print(f"Saved PDF and 300-DPI PNG figures to {args.output}")
 
 

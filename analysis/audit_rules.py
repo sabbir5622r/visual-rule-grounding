@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from analysis.analyze_results import find_runs, read_run
+from analysis.paper_inputs import controls, paper_runs
 from visual_rules.methods import run_method
 from visual_rules.models import MODEL_REVISIONS
 from visual_rules.rules import parse_values, parse_rule
@@ -71,11 +72,14 @@ def audit(root, out):
     out.mkdir(exist_ok=True, parents=True)
     data = defaultdict(list)
     seen = {}
-    for d, s, z in find_runs(root):
-        if d not in ('rord', 'heldout') or not s.endswith(('-qwen-results.zip', '-gemma-results.zip')):
+    audits = controls()
+    inputs = paper_runs(audits) if root is None else (
+        read_run(d, s, z) for d, s, z in find_runs(root) if d in ('rord', 'heldout')
+    )
+    for a in inputs:
+        d, m = a['dataset'], a['model']
+        if d == 'scenediff':
             continue
-        a = read_run(d, s, z)
-        m = a['model']
         assert a['config']['model_revision'] == MODEL_REVISIONS[m]
         if seen.setdefault(d, a['fingerprint']) != a['fingerprint']:
             raise ValueError('Mismatched datasets')
@@ -87,27 +91,31 @@ def audit(root, out):
                 rule = parse_rule(raw['rule'])
                 counts = parse_values(raw['values'])
                 assert (rule.applies(counts) if rule and counts else None) is idx[i, method]['answer']
-            data[d, m, e['language']].append(dict(group=e['group'], prompt=prompt(e),
-                                                  ref=e['rule_code'], gold=e['answer'], counts=f['values'], F=f['rule'], C=c['rule']))
+            text = prompt(e)
+            archived = audits[m]['rules'][text]
+            policy = 'C' if a['config'].get('stop_policy') == 'model' else 'C0'
+            if archived[policy] != c['rule']:
+                raise ValueError(f'Unexpected {policy} output for {m} on {i}')
+            data[d, m, e['language']].append(dict(group=e['group'], prompt=text,
+                                                  ref=e['rule_code'], gold=e['answer'], counts=f['values'], F=f['rule'], C0=archived['C0'], C=archived['C']))
     if not data:
         raise ValueError('No matching archives. Check --results.')
     stats = []
     hist = []
     raw = []
-    cases = []
+    cases = defaultdict(list)
     for (d, m, l), rows in sorted(data.items()):
         if len(rows) != {'rord': 692, 'heldout': 96}[d]:
             raise ValueError('Duplicate or incomplete archives')
-        if m == 'gemma':
-            cases.append(dict(dataset=d, language=l, rows=rows))
+        cases[m].append(dict(dataset=d, language=l, rows=rows))
         freq = Counter(r['prompt'] for r in rows)
         unique = {r['prompt']: r for r in rows}
         for p, r in unique.items():
             assert all((v['F'], v['C'], v['ref']) == (r['F'], r['C'], r['ref'])
                        for v in rows if v['prompt'] == p)
             raw.append(dict(dataset=d, model=m, language=l, items=freq[p], reference=r['ref'],
-                            free=r['F'], constrained=r['C'], free_category=classify(r['F']), prompt=p))
-        for k in ['F', 'C']:
+                            free=r['F'], tokenizer_only=r['C0'], constrained=r['C'], free_category=classify(r['F']), prompt=p))
+        for k in ['F', 'C0', 'C']:
             stats.append(dict(dataset=d, model=m, language=l, method=k, **
                          score(rows, {p: r[k] for p, r in unique.items()})))
             for unit, subset in [('items', rows), ('prompts', list(unique.values()))]:
@@ -128,14 +136,15 @@ def audit(root, out):
             q.append(dict(dataset=d, category=k, prompts=len(sub), items=sum(r['items'] for r in sub)))
     if q:
         save(out/'qwen_bn.csv', q)
-    (out/'gemma_cases.json').write_text(json.dumps(cases, ensure_ascii=False), encoding='utf8')
+    for model, records in cases.items():
+        (out/f'{model}_cases.json').write_text(json.dumps(records, ensure_ascii=False), encoding='utf8')
     print(*q, sep='\n')
     print('Saved', out)
 
 
 if __name__ == '__main__':
     ap = argparse.ArgumentParser()
-    ap.add_argument('--results', type=Path, default=ROOT / 'results')
+    ap.add_argument('--results', type=Path)
     ap.add_argument('--out', type=Path, default=OUTPUT)
     a = ap.parse_args()
     audit(a.results, a.out)

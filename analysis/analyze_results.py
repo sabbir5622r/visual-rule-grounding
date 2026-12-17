@@ -14,6 +14,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from analysis.paper_inputs import INPUTS, ablations, apply_audit, controls, paper_runs, termination_summary
 from visual_rules.dataset import CORE_CONDITIONS
 from visual_rules.models import MODEL_IDS
 from visual_rules.rules import parse_rule, parse_values
@@ -33,7 +34,8 @@ DEFAULT_TABLES = ROOT / "results" / "paper_analysis" / "tables"
 
 def parse_arguments():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--results", type=Path, default=ROOT / "results")
+    parser.add_argument("--results", type=Path, help="Use external prediction archives instead of the paper inputs")
+    parser.add_argument("--tokenizer-only", action="store_true", help="Reproduce the original C0 policy")
     parser.add_argument("--output", type=Path, default=DEFAULT_TABLES)
     parser.add_argument("--bootstrap-repeats", type=int, default=5000)
     parser.add_argument("--seed", type=int, default=42)
@@ -318,8 +320,12 @@ def main():
         raise ValueError("Use at least one bootstrap repeat")
     runs = {}
     cohorts = {}
-    for dataset, source, archive in find_runs(args.results):
-        run = read_run(dataset, source, archive)
+    audits = controls()
+    inputs = paper_runs(audits) if args.results is None else (
+        read_run(dataset, source, archive) for dataset, source, archive in find_runs(args.results)
+    )
+    for run in inputs:
+        dataset, source = run["dataset"], run["source"]
         key = dataset, run["model"]
         previous = runs.get(key)
         if previous:
@@ -338,7 +344,17 @@ def main():
 
     rng = np.random.default_rng(args.seed)
     tables = defaultdict(list)
+    if args.results is None:
+        tables["termination.csv"].extend(termination_summary(audits))
+        for model in ("qwen", "gemma"):
+            tables["ablations.csv"].extend(ablations(runs["rord", model], args.seed, args.bootstrap_repeats))
     for key in sorted(runs):
+        run = runs[key]
+        policy = run["config"].get("stop_policy", "tokenizer")
+        if policy not in ("model", "tokenizer") or (args.tokenizer_only and policy != "tokenizer"):
+            raise ValueError(f"Cannot use {policy} archive for the requested policy")
+        if policy == "tokenizer" and not args.tokenizer_only:
+            apply_audit(run, audits[run["model"]])
         for name, rows in summarize_run(runs[key], rng, args.bootstrap_repeats).items():
             tables[name].extend(rows)
 
@@ -346,6 +362,8 @@ def main():
     for name, rows in tables.items():
         write_table(args.output / name, rows)
     manifest = {
+        "stop_policy": "tokenizer" if args.tokenizer_only else "model",
+        "paper_inputs_sha256": sha256(INPUTS.read_bytes()).hexdigest(),
         "seed": args.seed, "bootstrap_repeats": args.bootstrap_repeats,
         "confidence_level": 0.95, "resampling_unit": "capture environment",
         "runs": [{"dataset": key[0], "model": key[1], "source": runs[key]["source"],

@@ -39,14 +39,14 @@ The study compares direct answering, free-form rule execution, and grammar-const
 |---|---|---:|---:|---:|
 | Qwen | English | **45.1** | 29.5 | 29.5 |
 | Qwen | Bangla | 17.9 | 0.0 | **30.1** |
-| Gemma | English | 1.7 | **52.6** | 18.5 |
-| Gemma | Bangla | 2.3 | **35.3** | 9.2 |
+| Gemma | English | 1.7 | 52.6 | **53.2** |
+| Gemma | Bangla | 2.3 | **35.3** | **35.3** |
 | Centurio Aya | English | 10.4 | **45.1** | **45.1** |
 | Centurio Aya | Bangla | 1.7 | **10.4** | **10.4** |
 | SmolVLM2 | English | 0.0 | 0.0 | 0.0 |
 | SmolVLM2 | Bangla | 0.0 | 0.0 | 0.0 |
 
-Values are the percentage of RORD pairs with all four decisions correct. On Bangla rules, grammar constraints raised Qwen's rule parseability from 0.6% to 100% and improved its all-four accuracy. Gemma's all-four accuracy was highest with free-form execution in both languages. The Bangla pattern repeated on the held-out photos.
+Values are the percentage of RORD pairs with all four decisions correct. On Bangla rules, grammar constraints raised Qwen's rule parseability from 0.6% to 100% and improved its all-four accuracy. Gemma's two execution methods tied at 35.3% in Bangla. Changing the permitted stop tokens affected 55 of Gemma's 86 rules and none of the other models' rules.
 
 ## Experimental design
 
@@ -77,33 +77,11 @@ source .venv/bin/activate
 python -m pip install -e .
 ```
 
-### 2. Prepare the datasets
+<a id="4-reproduce-tables-and-figures"></a>
 
-Obtain the validation archive and original review CSV as described in the [data guide](data/README.md).
+### 2. Reproduce tables and figures
 
-```bash
-python data/prepare_rord.py --source-zip data/raw/rord-validation.zip --review data/review/rord-audits-01-to-15-reviewed.csv
-python -m visual_rules validate --data data/processed/rord-main-v1/data
-```
-
-### 3. Run a smoke test
-
-```bash
-python -m visual_rules run --backend oracle --data data/processed/rord-main-v1/data --output runs/oracle-smoke --take 1 --methods direct execute
-```
-
-### 4. Run the full matrix
-
-```bash
-python -m pip install -r requirements.txt
-python experiments/run_rord.py --backend qwen --state data/processed/rord-main-v1
-```
-
-See [`experiments/README.md`](experiments/README.md) for the other backends and their requirements. Evaluations save checkpoints and export one result archive per backend.
-
-### 5. Reproduce tables and figures
-
-Place the four `rord-main-v1-<backend>-results.zip` files, or the combined `rord results.zip`, in `results/`. To include the secondary sets, add the four `visual-rule-photo-heldout-<backend>-results.zip` files and `scenediff-replication-v2-qwen-results.zip`.
+The saved responses and review records in `data/paper_inputs.zip` support offline analysis without a GPU.
 
 ```bash
 python -m pip install -r requirements-analysis.txt
@@ -111,25 +89,26 @@ python analysis/analyze_results.py
 python analysis/make_figures.py
 ```
 
-The scripts write to `results/paper_analysis/`. Figure generation requires Times New Roman. Use `--font-dir` if Matplotlib cannot find it.
+Outputs are in `results/paper_analysis/`. Figures 4 and 7 use `06_paired_method_effects.pdf` and `11_decision_change_consistency.pdf`. Photo galleries require the image-bearing run archives in `results/`.
 
-### 6. Audit rule generation
-
-Use the Qwen and Gemma result archives from step 5. The first command checks Qwen's Bangla parsing failures and both models' thresholds. The second replays Gemma's saved predictions with shortened final thresholds as a sensitivity check.
+### 3. Check rule generation
 
 ```bash
 python analysis/audit_rules.py
-python experiments/gemma_decoder_audit.py replay
+python experiments/gemma_decoder_audit.py replay --backend gemma
 ```
 
-With access to the Gemma checkpoint, inspect token prefixes or rerun the decoder with alternative stop tokens. The GPU run uses the same two-GPU setup as the original Gemma evaluation.
+Use any backend above. Replace `replay` with `tokens` to inspect the tokenizer or `gpu` to regenerate the controls. For the original scores, run `python analysis/analyze_results.py --tokenizer-only --output results/original`.
+
+### 4. Run inference
+
+Follow the [data guide](data/README.md) and [model setup](experiments/README.md). The decoder accepts tokenizer and model stop tokens by default. Use `--stop-policy tokenizer` in a fresh state for the original policy.
 
 ```bash
-python experiments/gemma_decoder_audit.py tokens
-python experiments/gemma_decoder_audit.py gpu
+python experiments/run_rord.py --backend qwen --state data/processed/rord-main-v1
 ```
 
-Outputs are saved in `results/paper_analysis/rule_audit/`.
+After running all four RORD models, use `python analysis/analyze_results.py --results data/processed --output results/rerun` to score the exported archives.
 
 ## Repository structure
 
@@ -146,8 +125,6 @@ visual-rule-grounding/
 ├── requirements-centurio.txt
 └── requirements-analysis.txt
 ```
-
-Datasets, model weights, raw predictions, and generated outputs are excluded from Git. The original review files are required for an exact rebuild.
 
 ## 📚 Citation
 

@@ -206,7 +206,7 @@ def constrained_rules(state, settings, examples, predictions, load_model):
 
         def decode_pending(log_path):
             model = load_model(backend, settings["model_revision"], settings["visual_tokens"])
-            decode = make_decoder(model)
+            decode = make_decoder(model, settings["stop_policy"])
             for index, prompt in enumerate(pending, 1):
                 response = decode(prompt, requests[prompt])
                 if parse_rule(response) is None:
@@ -229,20 +229,25 @@ def constrained_rules(state, settings, examples, predictions, load_model):
 def main():
     parser = ArgumentParser()
     parser.add_argument("--backend", choices=("qwen", "gemma", "centurio", "smolvlm"), required=True)
+    parser.add_argument("--stop-policy", choices=("model", "tokenizer"), default="model")
     parser.add_argument("--state", type=Path, required=True)
     parser.add_argument("--compute-provider", default="unspecified")
     parser.add_argument("--usd-cost", type=float)
     args = parser.parse_args()
     state, backend = args.state, args.backend
     examples, manifest, dataset_digest = load_dataset(state / "data")
-    if manifest["split"] != "rord_replication_v1" or dataset_digest != EXPECTED_DATASET:
-        raise RuntimeError("Use the sealed 173-pair RORD dataset.")
+    with ZipFile(ROOT / "data" / "paper_inputs.zip") as bundle:
+        accepted = {EXPECTED_DATASET, *(sha256(bundle.read(f"{name}/manifest.json")).hexdigest()
+                                        for name in ("heldout", "scenediff"))}
+    if dataset_digest not in accepted:
+        raise RuntimeError("Use a sealed RORD, held-out or SceneDiff dataset.")
     provenance = state / "provenance"
     pairs = json.loads((provenance / "sources.json").read_text(encoding="utf-8"))["pairs"]
     by_scene = {f"photo-{pair['id']}": pair["cluster"] for pair in pairs}
     if set(by_scene) != {row["group"] for row in examples}:
         raise RuntimeError("The photo environment labels do not match the dataset.")
     settings = {
+        "stop_policy": args.stop_policy,
         "backend": backend, "model_id": MODEL_IDS[backend], "model_revision": MODEL_REVISIONS[backend],
         "evaluation_batch_size": 512, "usd_cost": args.usd_cost, "compute_provider": args.compute_provider,
         "dataset_sha256": dataset_digest,
@@ -322,9 +327,23 @@ def build_grammar(tokenizer):
                 transitions.setdefault(tuple(tokens[:length]), set()).add(token)
     return {prefix: sorted(next_tokens) for prefix, next_tokens in transitions.items()}, longest, stop
 
-def make_decoder(model):
+def allowed_stops(model_eos, tokenizer_eos):
+    native = [model_eos] if isinstance(model_eos, int) else model_eos or []
+    return sorted({tokenizer_eos, *native})
+
+
+def make_decoder(model, stop_policy="model"):
     tokenizer = model.processor.tokenizer
     transitions, limit, stop = build_grammar(tokenizer)
+
+    ends = [stop]
+    if stop_policy == "model":
+        ends = allowed_stops(model.model.generation_config.eos_token_id, stop)
+        for prefix, tokens in transitions.items():
+            if stop in tokens:
+                transitions[prefix] = sorted(set(tokens).union(ends))
+    elif stop_policy != "tokenizer":
+        raise ValueError("Unknown stop policy")
 
     def decode(prompt, original_limit):
         if limit > original_limit:
@@ -341,8 +360,8 @@ def make_decoder(model):
 
         def allowed_tokens(batch_index, input_ids):
             prefix = tuple(input_ids[prompt_length:].tolist())
-            if prefix and prefix[-1] == stop:
-                return [stop]
+            if prefix and prefix[-1] in ends:
+                return ends
             if prefix not in transitions:
                 raise RuntimeError("Decoding left the supported rule grammar.")
             return transitions[prefix]
@@ -350,7 +369,7 @@ def make_decoder(model):
         with model.torch.inference_mode():
             result = model.model.generate(
                 **inputs, max_new_tokens=original_limit, do_sample=False,
-                prefix_allowed_tokens_fn=allowed_tokens, eos_token_id=stop, **generation_settings,
+                prefix_allowed_tokens_fn=allowed_tokens, eos_token_id=ends, **generation_settings,
             )
         return tokenizer.batch_decode(
             result[:, prompt_length:], skip_special_tokens=True
